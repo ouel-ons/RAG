@@ -17,13 +17,13 @@ class Pipeline:
     def __init__(self, index_directory: str = "data/processed") -> None:
         """Store the index directory; load the index only when needed."""
         self.index_directory = index_directory
-        self._engine: Index | None = None
+        self._index_loaded: Index | None = None
 
     def engine(self) -> Index:
         """Load the index once and reuse it for subsequent searches."""
-        if self._engine is None:
-            self._engine = Index(self.index_directory)
-        return self._engine
+        if self._index_loaded is None:
+            self._index_loaded = Index(self.index_directory)
+        return self._index_loaded
 
     def index(self, raw_directory: str = "data/raw", max_chunk_size: int = 2000,
               semantic: bool = False, incremental: bool = True,
@@ -31,7 +31,7 @@ class Pipeline:
         """Build the BM25 index and optionally generate semantic embeddings."""
         result = Index.build(raw_directory, self.index_directory, max_chunk_size,
                              semantic, incremental, embedding_model)
-        self._engine = None
+        self._index_loaded = None
         return result
 
     def search(self, query: str, k: int = 5, mode: str = "lexical",
