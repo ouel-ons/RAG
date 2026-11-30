@@ -85,93 +85,180 @@ class Index:
               max_chunk_size: int = 2000, semantic: bool = False,
               incremental: bool = True,
               embedding_model: str = EMBEDDING_MODEL) -> dict[str, Any]:
-        """Rechunk only changed files and refit corpus-wide BM25 statistics.
-
-        BM25 IDF values depend on all documents, so a global sparse refit is
-        necessary after edits even though unchanged chunks are reused.
-        """
+        """Build the index, reusing unchanged chunks and vectors."""
         started = time.monotonic()
+        input_dir, output_dir = Path(raw), Path(directory)
+        metadata_path = output_dir / "index.json"
+
         if not 1 <= max_chunk_size <= 2000:
             raise ValueError("max_chunk_size must be between 1 and 2000")
-        root, dest = Path(raw), Path(directory)
-        if not root.is_dir():
+        if not input_dir.is_dir():
             raise ValueError(f"corpus directory does not exist: {raw}")
-        files = sorted(p for p in root.rglob("*") if p.is_file()
-                       and not p.is_symlink()
-                       and p.suffix.lower() in {".py", ".md", ".rst", ".txt"})
-        old: dict[str, Any] = {}
-        if incremental and (dest / "index.json").exists():
-            old = load_json(dest / "index.json")
-        compatible = (old.get("schema") == SCHEMA and
-                      old.get("max_chunk_size") == max_chunk_size)
-        previous: dict[str, list[dict[str, Any]]] = {}
+
+        files = sorted(
+            path for path in input_dir.rglob("*")
+            if path.is_file() and not path.is_symlink()
+            and path.suffix.lower() in {".py", ".md", ".rst", ".txt"}
+        )
+
+        # Load compatible chunks from the previous build.
+        old_index: dict[str, Any] = {}
+        if incremental and metadata_path.exists():
+            old_index = load_json(metadata_path)
+
+        compatible = (
+            old_index.get("schema") == SCHEMA
+            and old_index.get("max_chunk_size") == max_chunk_size
+        )
+        old_chunks: dict[str, list[dict[str, Any]]] = {}
         if compatible:
-            for chunk in old["chunks"]:
-                previous.setdefault(chunk["source"]["file_path"], []).append(chunk)
-        chunks = []
-        hashes = {}
-        changed = 0
+            for chunk in old_index["chunks"]:
+                path = chunk["source"]["file_path"]
+                old_chunks.setdefault(path, []).append(chunk)
+
+        # Read files and create or reuse their chunks.
+        chunks: list[dict[str, Any]] = []
+        file_hashes: dict[str, str] = {}
+        changed_files = 0
+
         for path in tqdm(files, desc="Indexing", unit="file"):
-            name = path.as_posix()
+            filename = path.as_posix()
             text = path.read_text(encoding="utf-8", errors="replace")
-            fingerprint = digest(text)
-            hashes[name] = fingerprint
-            if compatible and old["hashes"].get(name) == fingerprint:
-                chunks.extend(previous.get(name, []))
+            file_hash = digest(text)
+            file_hashes[filename] = file_hash
+
+            if compatible and old_index["hashes"].get(filename) == file_hash:
+                chunks.extend(old_chunks.get(filename, []))
                 continue
-            changed += 1
-            for source in chunk_file(name, text, max_chunk_size):
-                chunks.append({"source": source.model_dump(),
-                               "text": text[source.first_character_index:
-                                            source.last_character_index]})
+
+            changed_files += 1
+            for source in chunk_file(filename, text, max_chunk_size):
+                start = source.first_character_index
+                end = source.last_character_index
+                chunks.append({
+                    "source": source.model_dump(),
+                    "text": text[start:end],
+                })
+
         if not chunks:
             raise ValueError("corpus contains no nonempty supported text files")
+
+        # Reuse the complete index when its contents and settings match.
         revision = digest(json.dumps(
-            [SCHEMA, hashes, max_chunk_size, semantic, embedding_model],
-            sort_keys=True))
-        required = [dest / "bm25" / name for name in LEXICAL_FILES]
+            [SCHEMA, file_hashes, max_chunk_size, semantic, embedding_model],
+            sort_keys=True,
+        ))
+        required_files = [
+            output_dir / "bm25" / name for name in LEXICAL_FILES
+        ]
         if semantic:
-            required.append(dest / "dense.npz")
-        if (compatible and revision == old.get("revision") and
-                all(path.is_file() for path in required)):
-            return {"files": len(files), "chunks": len(chunks), "changed_files": 0,
-                    "seconds": round(time.monotonic() - started, 3), "reused": True}
-        dest.mkdir(parents=True, exist_ok=True)
+            required_files.append(output_dir / "dense.npz")
+
+        if (compatible and revision == old_index.get("revision")
+                and all(path.is_file() for path in required_files)):
+            return {
+                "files": len(files), "chunks": len(chunks),
+                "changed_files": 0, "reused": True,
+                "seconds": round(time.monotonic() - started, 3),
+            }
+
+        # Build and save the requested search representations.
+        output_dir.mkdir(parents=True, exist_ok=True)
+        searchable_texts = [cls.search_text(chunk) for chunk in chunks]
+
         if semantic:
-            # Reuse vectors for unchanged contents even if their order shifts.
-            vectors_by_text: dict[str, Any] = {}
-            if (old.get("semantic") and
-                    old.get("embedding_model") == embedding_model and
-                    (dest / "dense.npz").exists()):
-                vectors = np.load(dest / "dense.npz")["vectors"]
-                vectors_by_text = {digest(cls.search_text(c)): v
-                                   for c, v in zip(old["chunks"], vectors)}
-            missing = list(dict.fromkeys(cls.search_text(c) for c in chunks
-                           if digest(cls.search_text(c)) not in vectors_by_text))
-            if missing:
-                import torch
-                from sentence_transformers import SentenceTransformer
-                torch.set_num_threads(min(4, torch.get_num_threads()))
-                encoder = SentenceTransformer(embedding_model, device="cpu")
-                encoded = encoder.encode(missing, normalize_embeddings=True,
-                                         show_progress_bar=True, batch_size=64)
-                vectors_by_text.update({digest(t): v for t, v in zip(missing, encoded)})
-            vectors = np.stack([vectors_by_text[digest(cls.search_text(c))]
-                                for c in chunks])
-            np.savez_compressed(dest / "dense.tmp.npz", vectors=vectors)
-            (dest / "dense.tmp.npz").replace(dest / "dense.npz")
-        payload = {"schema": SCHEMA, "revision": revision, "hashes": hashes,
-                   "max_chunk_size": max_chunk_size, "semantic": semantic,
-                   "embedding_model": embedding_model, "chunks": chunks}
-        retriever = bm25s.BM25(k1=1.5, b=0.75, method="lucene")
-        corpus_tokens = [tokens(cls.search_text(c)) for c in chunks]
+            cls._save_semantic_vectors(
+                searchable_texts, old_index, output_dir, embedding_model,
+            )
+
+        corpus_tokens = [tokens(text) for text in searchable_texts]
         if not any(corpus_tokens):
             raise ValueError("corpus contains no searchable tokens")
-        retriever.index(corpus_tokens, show_progress=True)
-        retriever.save(str(dest / "bm25"), allow_pickle=False)
-        save_json(dest / "index.json", payload)
-        return {"files": len(files), "chunks": len(chunks), "changed_files": changed,
-                "seconds": round(time.monotonic() - started, 3), "reused": False}
+
+        bm25_index = bm25s.BM25(k1=1.5, b=0.75, method="lucene")
+        bm25_index.index(corpus_tokens, show_progress=True)
+        bm25_index.save(str(output_dir / "bm25"), allow_pickle=False)
+
+        save_json(metadata_path, {
+            "schema": SCHEMA,
+            "revision": revision,
+            "hashes": file_hashes,
+            "max_chunk_size": max_chunk_size,
+            "semantic": semantic,
+            "embedding_model": embedding_model,
+            "chunks": chunks,
+        })
+        return {
+            "files": len(files), "chunks": len(chunks),
+            "changed_files": changed_files, "reused": False,
+            "seconds": round(time.monotonic() - started, 3),
+        }
+
+    @classmethod
+    def _save_semantic_vectors(
+        cls,
+        searchable_texts: list[str],
+        previous_index: dict[str, Any],
+        output_directory: Path,
+        embedding_model: str,
+    ) -> None:
+        """Reuse existing vectors and encode only missing text."""
+        vectors_path = output_directory / "dense.npz"
+        vectors_by_hash: dict[str, Any] = {}
+
+        # Load reusable vectors from the previous index.
+        can_reuse_vectors = (
+            previous_index.get("semantic")
+            and previous_index.get("embedding_model") == embedding_model
+            and vectors_path.exists()
+        )
+
+        if can_reuse_vectors:
+            with np.load(vectors_path) as saved:
+                previous_vectors = saved["vectors"]
+
+            for chunk, vector in zip(
+                previous_index["chunks"],
+                previous_vectors,
+            ):
+                text_hash = digest(cls.search_text(chunk))
+                vectors_by_hash[text_hash] = vector
+
+        # Collect missing text once, even if several chunks contain it.
+        text_hashes = [digest(text) for text in searchable_texts]
+        missing_texts: dict[str, str] = {}
+
+        for text_hash, text in zip(text_hashes, searchable_texts):
+            if text_hash not in vectors_by_hash:
+                missing_texts.setdefault(text_hash, text)
+
+        # Load the model only when new vectors are needed.
+        if missing_texts:
+            import torch
+            from sentence_transformers import SentenceTransformer
+
+            torch.set_num_threads(min(4, torch.get_num_threads()))
+            encoder = SentenceTransformer(embedding_model, device="cpu")
+
+            new_vectors = encoder.encode(
+                list(missing_texts.values()),
+                normalize_embeddings=True,
+                show_progress_bar=True,
+                batch_size=64,
+            )
+
+            for text_hash, vector in zip(missing_texts, new_vectors):
+                vectors_by_hash[text_hash] = vector
+
+        # Keep vectors in exactly the same order as the current chunks.
+        vectors = np.stack([
+            vectors_by_hash[text_hash]
+            for text_hash in text_hashes
+        ])
+
+        temporary_path = output_directory / "dense.tmp.npz"
+        np.savez_compressed(temporary_path, vectors=vectors)
+        temporary_path.replace(vectors_path)
 
     def search(self, query: str, k: int = 5,
                mode: str = "lexical") -> list[MinimalSource]:

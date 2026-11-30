@@ -15,12 +15,12 @@ class Pipeline:
     """Index, retrieve, answer, evaluate, and serve a code corpus."""
 
     def __init__(self, index_directory: str = "data/processed") -> None:
-        """Select persisted artifacts without loading models eagerly."""
+        """Store the index directory; load the index only when needed."""
         self.index_directory = index_directory
         self._engine: Index | None = None
 
     def engine(self) -> Index:
-        """Reuse the loaded lexical/dense index across batch queries."""
+        """Load the index once and reuse it for subsequent searches."""
         if self._engine is None:
             self._engine = Index(self.index_directory)
         return self._engine
@@ -28,7 +28,7 @@ class Pipeline:
     def index(self, raw_directory: str = "data/raw", max_chunk_size: int = 2000,
               semantic: bool = False, incremental: bool = True,
               embedding_model: str = EMBEDDING_MODEL) -> dict[str, Any]:
-        """Build the lexical index, optionally also CPU embeddings."""
+        """Build the BM25 index and optionally generate semantic embeddings."""
         result = Index.build(raw_directory, self.index_directory, max_chunk_size,
                              semantic, incremental, embedding_model)
         self._engine = None
