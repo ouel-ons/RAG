@@ -643,7 +643,6 @@ model-repository cache directly.
 
 ## Resources
 
-- [Project subject](RAG.pdf)
 - [bm25s](https://github.com/xhluca/bm25s)
 - [BM25 overview](https://en.wikipedia.org/wiki/Okapi_BM25)
 - [Scikit-learn text feature extraction](https://scikit-learn.org/stable/modules/feature_extraction.html#text-feature-extraction)

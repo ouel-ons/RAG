@@ -24,10 +24,10 @@ def unpack(archive: Path, destination: Path, prefix: str = "") -> None:
 
 def main() -> None:
     """Extract corpus, datasets and the Linux evaluator to ignored paths."""
-    unpack(Path('zip_files/vllm-0.10.1.zip'), Path('data/raw'))
-    unpack(Path('zip_files/datasets_public.zip'), Path('data/datasets'),
+    unpack(Path('vllm-0.10.1.zip'), Path('data/raw'))
+    unpack(Path('datasets_public.zip'), Path('data/datasets'),
            'datasets_public/public/')
-    unpack(Path('zip_files/moulinette.zip'), Path('data/tools'))
+    unpack(Path('moulinette.zip'), Path('data/tools'))
     tool = Path('data/tools/moulinette-ubuntu')
     tool.chmod(0o755)
     print('Prepared data/raw, data/datasets, and data/tools')
