@@ -1,4 +1,5 @@
-"""Generate grounded answers using a local language model."""
+"""Generate answers from retrieved source passages."""
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,16 +18,16 @@ SYSTEM_PROMPT = (
 
 
 class Generator:
-    """Load a model when needed and reuse it for subsequent answers."""
+    """Load Qwen once and reuse it to answer questions."""
 
     def __init__(self, model: str = DEFAULT_MODEL,
                  max_new_tokens: int = 256,
                  context_tokens: int = 4096) -> None:
-        """Store the model name and prompt/output token budgets."""
+        """Store the model and token-budget settings."""
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         if context_tokens < max_new_tokens + 128:
-            raise ValueError("context budget leaves too little room for a prompt")
+            raise ValueError("context budget leaves too little prompt space")
 
         self.model_name = model
         self.max_new_tokens = max_new_tokens
@@ -35,7 +36,7 @@ class Generator:
         self.model: Any = None
 
     def _load_model(self) -> None:
-        """Load the tokenizer and CPU model once."""
+        """Load the tokenizer and CPU model when first needed."""
         if self.model is not None:
             return
 
@@ -46,26 +47,25 @@ class Generator:
 
         tokenizer = AutoTokenizer.from_pretrained(self.model_name)
         model = AutoModelForCausalLM.from_pretrained(
-            self.model_name,
-            dtype=torch.float32,
+            self.model_name, dtype=torch.float32,
         ).eval()
 
         self.tokenizer = tokenizer
         self.model = model
 
     def _token_count(self, text: str) -> int:
-        """Count tokens without adding a second set of special tokens."""
+        """Count tokens using the model's tokenizer."""
         return len(self.tokenizer.encode(
             text, add_special_tokens=False,
         ))
 
     def _build_prompt(self, question: str,
                       sources: list[MinimalSource]) -> str:
-        """Fit retrieved evidence into the available prompt budget."""
+        """Read evidence and fit it within the prompt budget."""
+        total_budget = self.context_tokens
         model_limit = getattr(
             self.model.config, "max_position_embeddings", None,
         )
-        total_budget = self.context_tokens
         if model_limit is not None:
             total_budget = min(total_budget, int(model_limit))
 
@@ -73,7 +73,6 @@ class Generator:
         if prompt_budget < 128:
             raise ValueError("model context limit leaves too little prompt space")
 
-        # Prevent a long question from consuming the entire prompt.
         question_tokens = self.tokenizer.encode(
             question, add_special_tokens=False,
         )
@@ -81,7 +80,7 @@ class Generator:
             question_tokens[:min(512, prompt_budget // 3)],
         )
 
-        # Read each file once, even when several sources use the same file.
+        # Read each file once and tokenize its retrieved passages.
         file_texts: dict[str, str] = {}
         passages: list[list[int]] = []
 
@@ -99,13 +98,11 @@ class Generator:
                 snippet, add_special_tokens=False,
             ))
 
-        # Prefer matching filenames; preserve retrieval order for ties.
-        import re
-
+        # Prefer matching filenames while preserving original citation numbers.
         question_terms = set(re.findall(r"[a-z0-9]+", question.lower()))
 
         def filename_matches(i: int) -> int:
-            """Count question terms appearing in the source filename."""
+            """Count question terms present in a source filename."""
             filename = Path(sources[i].file_path).stem.lower()
             filename_terms = set(re.findall(r"[a-z0-9]+", filename))
             return len(question_terms & filename_terms)
@@ -115,16 +112,13 @@ class Generator:
         )
 
         def format_prompt(allocations: list[int]) -> str:
-            """Format evidence in its original retrieval order."""
+            """Assemble the allowed evidence and apply the chat template."""
             blocks = []
-            for number in evidence_order:
-                source = sources[number]
+            for i in evidence_order:
                 excerpt = self.tokenizer.decode(
-                    passages[number][:allocations[number]],
+                    passages[i][:allocations[i]],
                 )
-                blocks.append(
-                    f"[{number + 1}] {source.file_path}\n{excerpt}",
-                )
+                blocks.append(f"[{i + 1}] {sources[i].file_path}\n{excerpt}")
 
             evidence = "\n\n".join(blocks)
             messages = [
@@ -141,14 +135,14 @@ class Generator:
                 enable_thinking=False,
             ))
 
-        # Count instructions, question, source labels, and chat formatting.
+        # Reserve space for instructions, question, labels, and formatting.
         allocations = [0] * len(passages)
         overhead = self._token_count(format_prompt(allocations))
         remaining = prompt_budget - overhead - 32
         if remaining < 16 * len(passages):
             raise ValueError("too many sources for the context budget; reduce k")
 
-        # Share space fairly; redistribute space left by shorter passages.
+        # Share available space and redistribute unused passage allowances.
         active = [i for i, passage in enumerate(passages) if passage]
         while remaining > 0 and active:
             share = max(1, remaining // len(active))
@@ -161,7 +155,7 @@ class Generator:
                 i for i in active if allocations[i] < len(passages[i])
             ]
 
-        # Verify the final prompt because token boundaries can change.
+        # Check the actual final prompt length.
         prompt = format_prompt(allocations)
         while self._token_count(prompt) > prompt_budget:
             largest = max(
@@ -175,13 +169,12 @@ class Generator:
         return prompt
 
     def answer(self, question: str, sources: list[MinimalSource]) -> str:
-        """Generate an answer from retrieved evidence, or abstain."""
+        """Generate an evidence-based answer or return an abstention."""
         fallback = "I cannot answer this question from the available sources."
         if not question.strip() or not sources:
             return fallback
 
         import torch
-        from transformers import GenerationConfig
 
         self._load_model()
         prompt = self._build_prompt(question, sources)
@@ -192,24 +185,16 @@ class Generator:
             return_token_type_ids=False,
         )
 
-        pad_token = self.tokenizer.pad_token_id
-        if pad_token is None:
-            pad_token = self.tokenizer.eos_token_id
-
-        generation_config = GenerationConfig(
-            max_new_tokens=self.max_new_tokens,
-            do_sample=False,
-            eos_token_id=self.model.generation_config.eos_token_id,
-            bos_token_id=self.model.generation_config.bos_token_id,
-            pad_token_id=pad_token,
-        )
-
         with torch.inference_mode():
             output = self.model.generate(
                 **inputs,
-                generation_config=generation_config,
-                use_model_defaults=False,
+                max_new_tokens=self.max_new_tokens,
                 do_sample=False,
+                use_model_defaults=False,
+                temperature=1.0,
+                top_p=1.0,
+                top_k=50,
+                pad_token_id=self.tokenizer.pad_token_id,
             )
 
         prompt_length = inputs["input_ids"].shape[1]
@@ -217,4 +202,4 @@ class Generator:
             output[0, prompt_length:],
             skip_special_tokens=True,
         ).strip()
-        return str(answer) or fallback
+        return answer or fallback
