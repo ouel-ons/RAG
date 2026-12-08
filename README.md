@@ -657,5 +657,5 @@ model-repository cache directly.
 
 ### AI usage
 
-Codex assisted with subject analysis, environment preparation, troubleshooting, documentation, and interpretation of public
+AI assisted with subject analysis, environment preparation, troubleshooting, documentation, and interpretation of public
 validation results.
