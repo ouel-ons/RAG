@@ -8,4 +8,3 @@ data
 *.egg-info/
 .goinfre.env
 .venv.backup/
-vllm*
