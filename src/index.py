@@ -6,7 +6,8 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any
-
+from functools import lru_cache
+from nltk.stem import PorterStemmer
 import bm25s
 import numpy as np
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
@@ -15,7 +16,7 @@ from tqdm import tqdm
 from src.chunking import chunk_file
 from src.models import MinimalSource
 
-SCHEMA = 4
+SCHEMA = 5
 LEXICAL_FILES = (
     "data.csc.index.npy", "indices.csc.index.npy", "indptr.csc.index.npy",
     "vocab.index.json", "params.index.json",
@@ -27,12 +28,30 @@ STOP_WORDS = set(ENGLISH_STOP_WORDS) | {
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 
+_STEMMER = PorterStemmer()
+
+
+@lru_cache(maxsize=200000)
+def normalize_term(word: str) -> str:
+    """Stem alphabetic terms; preserve identifiers with symbols or digits."""
+    if word.isalpha():
+        return str(_STEMMER.stem(word))
+    return word
+
+
 def tokens(text: str) -> list[str]:
-    """Keep identifiers and split snake/camel case for natural-language queries."""
+    """Extract identifiers and normalized terms for lexical matching."""
     split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
     whole = re.findall(r"[a-zA-Z_][a-zA-Z_0-9]*", text.lower())
-    parts = re.findall(r"[a-zA-Z][a-zA-Z0-9]*", split.replace("_", " ").lower())
-    return [w for w in whole + parts if w not in STOP_WORDS and len(w) > 1]
+    parts = re.findall(
+        r"[a-zA-Z][a-zA-Z0-9]*",
+        split.replace("_", " ").lower(),
+    )
+    return [
+        normalize_term(word)
+        for word in whole + parts
+        if word not in STOP_WORDS and len(word) > 1
+    ]
 
 
 def digest(text: str) -> str:
