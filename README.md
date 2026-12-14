@@ -7,87 +7,40 @@
 A local Retrieval-Augmented Generation (RAG) system that answers questions
 about the supplied vLLM 0.10.1 source code and documentation.
 
-The system indexes the corpus, retrieves relevant passages, and supplies
-those passages to **Qwen/Qwen3-0.6B** to generate an answer. Source locations
-retain their exact file paths and character ranges.
+The application:
 
-The default retrieval method is **BM25**, implemented through the `bm25s`
-library. The project also implements five bonuses:
+1. Splits the corpus into chunks with exact source locations.
+2. Builds a searchable BM25 index.
+3. Retrieves relevant passages for a question.
+4. Supplies those passages to Qwen/Qwen3-0.6B.
+5. Saves structured search results and answers as JSON.
 
-- CPU semantic retrieval using MiniLM embeddings.
-- Hybrid lexical and semantic retrieval.
-- Incremental indexing.
-- Persistent index and query-result caching.
-- A local HTTP API.
+Five bonuses are implemented: semantic retrieval, hybrid retrieval,
+incremental indexing, caching, and a local HTTP API.
 
-vLLM is the **corpus being searched**. It does not need to be installed or
-run as an inference server. Answer generation uses Transformers and PyTorch.
+vLLM is the corpus being searched. It does not need to be installed or run.
+Generation uses Hugging Face Transformers and CPU PyTorch.
 
 ## Instructions
 
 ### Requirements
 
 - Python 3.10 or later.
-- The `uv` project and package manager.
-- Several gigabytes of available disk space and sufficient memory for local
-  model inference.
+- `uv` as the project and package manager.
+- Sufficient disk space and memory for local models.
 - Internet access for dependency installation and initial model downloads.
-- The supplied vLLM, public-dataset, and moulinette archives.
+- The supplied vLLM corpus and public dataset archives.
 
-A GPU is not required. PyTorch uses the official CPU wheel index.
-Dependency versions are recorded in `uv.lock`.
+No GPU is required. Dependency versions are recorded in `uv.lock`.
+PyTorch is installed from its official CPU wheel index.
 
-Install `uv` using the
+Install `uv` using its
 [official installation instructions](https://docs.astral.sh/uv/getting-started/installation/)
-if it is not already available.
+if necessary.
 
-Run project commands from the repository root.
+### Installation
 
-### Installation on 42 machines: goinfre
-
-On machines with limited home storage, configure goinfre **before installing
-the project dependencies**:
-
-```sh
-mkdir -p /goinfre/$USER
-python3 scripts/setup_goinfre.py
-source .goinfre.env
-```
-
-For a different campus storage location:
-
-```sh
-python3 scripts/setup_goinfre.py --root /sgoinfre/students/$USER
-source .goinfre.env
-```
-
-The selected personal storage directory must exist.
-
-The setup script installs dependencies into project-specific goinfre storage
-and creates links from the checkout:
-
-```text
-.venv  → goinfre virtual environment
-.cache → goinfre caches and model downloads
-data   → goinfre corpus, indices, and outputs
-```
-
-It also creates the Git-ignored `.goinfre.env` file, which configures model
-caches, package caches, managed Python storage, and temporary files.
-
-**Run `source .goinfre.env` in every new terminal before project commands.**
-
-Existing local data and caches are moved when safe. Conflicting destinations
-or links are refused. An existing real `.venv` cannot safely be relocated:
-rename it to `.venv.backup`, rerun setup, and remove the backup only after
-the new installation works.
-
-Goinfre may be local to a workstation or cleaned according to campus policy.
-Keep source code in Git and recreate the environment when necessary.
-
-### Standard installation
-
-For environments with sufficient storage:
+Run commands from the repository root:
 
 ```sh
 uv sync --frozen
@@ -95,21 +48,46 @@ uv sync --frozen
 
 Plain `uv sync` is also supported.
 
-### Prepare the supplied data
+### Optional manual goinfre configuration
+
+On 42 machines, configure storage before installing dependencies:
 
 ```sh
-uv run python scripts/prepare_data.py
+export RAG_STORAGE="/goinfre/$USER/rag-against-the-machine"
+mkdir -p "$RAG_STORAGE"
+
+export UV_PROJECT_ENVIRONMENT="$RAG_STORAGE/venv"
+export UV_CACHE_DIR="$RAG_STORAGE/uv-cache"
+export UV_PYTHON_INSTALL_DIR="$RAG_STORAGE/python"
+export HF_HOME="$RAG_STORAGE/huggingface"
+export HF_HUB_CACHE="$HF_HOME/hub"
+
+uv sync --frozen
 ```
 
-This extracts the supplied archives, checks ZIP integrity, validates extraction
-paths, and preserves existing files.
+Adapt the storage root to your campus. Repeat these exports in each new
+terminal before running project commands.
 
-Expected working layout:
+These settings place dependencies, managed Python, and Hugging Face model
+downloads in goinfre. They do not automatically move the corpus or outputs.
+If necessary, keep the checkout on goinfre or arrange a `data` symlink before
+preparing the corpus.
+
+Goinfre may be workstation-local or cleaned by the school. Keep source code
+in Git and recreate the environment when needed.
+
+### Data preparation and structure
+
+The corpus and datasets must be prepared manually. They are local runtime
+inputs and are not committed to Git.
+
+Required working layout:
 
 ```text
 .
 ├── src/
-├── scripts/
+├── docs/
+│   └── COMPLIANCE.md
 ├── pyproject.toml
 ├── uv.lock
 ├── Makefile
@@ -117,25 +95,77 @@ Expected working layout:
 └── data/
     ├── raw/
     │   └── vllm-0.10.1/
+    │       ├── docs/
+    │       ├── examples/
+    │       ├── tests/
+    │       ├── vllm/
+    │       └── ...
     ├── datasets/
     │   ├── AnsweredQuestions/
+    │   │   ├── dataset_docs_public.json
+    │   │   └── dataset_code_public.json
     │   └── UnansweredQuestions/
+    │       ├── dataset_docs_public.json
+    │       └── dataset_code_public.json
     ├── processed/
-    ├── output/
-    │   ├── search_results/
-    │   └── search_results_and_answer/
-    └── tools/
-        ├── moulinette-ubuntu
-        └── moulinette-fedora
+    └── output/
+        ├── search_results/
+        │   └── UnansweredQuestions/
+        └── search_results_and_answer/
+            └── UnansweredQuestions/
 ```
 
-`data/raw/` is the searchable corpus. Reference datasets are used only for
-evaluation; indexing and retrieval do not consult their answers or labels.
+`processed/` and output directories are generated by the application.
+Outputs for other dataset scopes should use separate subdirectories.
 
-Generated data, indices, outputs, virtual environments, and caches belong in
-ignored local storage. Do not commit generated model weights or outputs.
+### Extract the supplied archives
 
-### Build the lexical index
+For a fresh setup, assuming the supplied archives are stored locally in
+`zip_files/`:
+
+```sh
+mkdir -p data/raw data/datasets
+
+unzip -n zip_files/vllm-0.10.1.zip -d data/raw
+unzip -n zip_files/datasets_public.zip -d data
+
+cp -R data/datasets_public/public/. data/datasets/
+```
+
+The dataset archive contains the intermediate `datasets_public/public/`
+directories. The copy places its two question directories at the expected
+`data/datasets/` level.
+
+Check that these paths exist:
+
+```sh
+ls data/raw/vllm-0.10.1/vllm
+ls data/datasets/AnsweredQuestions
+ls data/datasets/UnansweredQuestions
+```
+
+Only files under `data/raw/` are indexed. Reference questions and answers are
+used for evaluation, not for constructing or querying the search index.
+
+Private datasets are supplied separately by the evaluator. Do not submit them.
+
+### Source paths
+
+Run from the repository root and preserve paths such as:
+
+```text
+data/raw/vllm-0.10.1/docs/features/lora.md
+```
+
+The evaluator compares paths exactly. Avoid adding a different prefix or
+moving the corpus without rebuilding and considering evaluation compatibility.
+
+Do not commit extracted corpora, datasets, generated indices, outputs,
+downloaded model weights, caches, or virtual environments.
+
+## Usage
+
+### Index the corpus
 
 ```sh
 uv run python -m src index --max_chunk_size 2000
@@ -143,11 +173,17 @@ uv run python -m src index --max_chunk_size 2000
 
 Defaults:
 
-- Corpus: `data/raw/`
-- Index: `data/processed/`
+- Input directory: `data/raw/`
+- Output index: `data/processed/`
 - Maximum chunk size: 2000 characters.
-- Semantic vectors: disabled.
+- Semantic indexing: disabled.
 - Incremental indexing: enabled.
+
+Force a complete lexical rebuild:
+
+```sh
+uv run python -m src index --incremental=False
+```
 
 ### Search one question
 
@@ -158,35 +194,22 @@ uv run python -m src search \
   --save_path data/output/search.json
 ```
 
-The command returns up to `k` ranked source locations. Each location contains
-a file path and a half-open character range.
+Results contain up to `k` ranked source locations.
 
 ### Generate one answer
 
 ```sh
 uv run python -m src answer \
-  "How do I dynamically load a LoRA adapter?" \
-  --k 5 \
+  "How to configure OpenAI server?" \
+  --k 10 \
   --save_path data/output/answer.json
 ```
 
 The default model is `Qwen/Qwen3-0.6B`.
 
-First use downloads the model. Subsequent runs can use cached files, although
-a new process still needs to load the model into memory.
+First use downloads the model. Later processes reuse downloaded files but
+still need to load the model into memory.
 
-A compatible local model directory or another supported Transformers causal
-language model can be selected explicitly:
-
-```sh
-uv run python -m src answer \
-  "How do I dynamically load a LoRA adapter?" \
-  --model /path/to/local/model \
-  --k 5
-```
-
-The required Qwen model remains the evaluation default. Other models must
-provide compatible tokenization, chat formatting, and generation behavior.
 
 ### Search a dataset
 
@@ -199,8 +222,8 @@ uv run python -m src search_dataset \
 
 Repeat with `dataset_code_public.json` for code questions.
 
-Keep outputs from `AnsweredQuestions` and `UnansweredQuestions` in separate
-directories: their dataset filenames can be identical.
+Keep outputs from AnsweredQuestions and UnansweredQuestions in separate
+directories to prevent filename collisions.
 
 ### Evaluate retrieval
 
@@ -212,24 +235,21 @@ uv run python -m src evaluate \
   --dataset_path data/datasets/AnsweredQuestions/dataset_docs_public.json
 ```
 
-Official public evaluation:
+The official moulinette is an external executable. For example, if it is
+located in the parent directory:
 
 ```sh
-data/tools/moulinette-ubuntu evaluate_student_search_results \
+../moulinette-ubuntu evaluate_student_search_results \
   data/output/search_results/UnansweredQuestions/dataset_docs_public.json \
   data/datasets/AnsweredQuestions/dataset_docs_public.json \
   --k 10 --max_context_length 2000
 ```
 
-Use the appropriate executable for the operating system.
+Adjust the executable path to your evaluation workspace.
 
-The application does not import or invoke the moulinette. It is an external
-evaluation tool.
+The application never imports or invokes the moulinette.
 
-Private datasets and exam scripts are supplied separately for evaluation.
-Private datasets are not expected to be included in the student repository.
-
-### Generate answers for saved search results
+### Generate a batch of answers
 
 ```sh
 uv run python -m src answer_dataset \
@@ -237,33 +257,23 @@ uv run python -m src answer_dataset \
   --save_directory data/output/search_results_and_answer/UnansweredQuestions
 ```
 
-This command uses the saved retrieved sources. It does not repeat retrieval.
-The generator reuses its loaded model across questions.
+This uses saved search results without repeating retrieval. The same loaded
+generator is reused across questions. Large answer batches can take a long
+time on CPU.
 
-Full answer batches can take a long time on CPU.
+### Custom directories
 
-### Configure paths
-
-The index directory is a global Fire option placed before the command:
+`index_directory` is a global Fire option placed before the command:
 
 ```sh
-uv run python -m src --index_directory /tmp/custom-index \
+uv run python -m src --index_directory data/custom-index \
   index --raw_directory data/raw
 
-uv run python -m src --index_directory /tmp/custom-index \
-  search "prefix caching" --save_path /tmp/search.json
+uv run python -m src --index_directory data/custom-index \
+  search "prefix caching" --save_path data/output/custom-search.json
 ```
 
-For official evaluation, preserve corpus paths such as:
-
-```text
-data/raw/vllm-0.10.1/docs/features/lora.md
-```
-
-The evaluator compares file paths exactly. Run from the repository root and
-avoid rewriting returned path prefixes.
-
-### Development commands
+### Makefile
 
 ```sh
 make install
@@ -274,17 +284,9 @@ make debug ARGS='search "prefix caching"'
 make clean
 ```
 
-The Makefile provides the required `install`, `run`, `debug`, `clean`, and
-`lint` targets.
+The required targets are `install`, `run`, `debug`, `clean`, and `lint`.
 
-`make lint` runs:
-
-```sh
-flake8 .
-mypy . --warn-return-any --warn-unused-ignores \
-  --ignore-missing-imports --disallow-untyped-defs --check-untyped-defs
-```
-
+`make lint` runs flake8 and mypy with the subject's required flags.
 Extracted third-party corpus directories are excluded from project linting.
 
 ## System architecture
@@ -292,113 +294,120 @@ Extracted third-party corpus directories are excluded from project linting.
 ```text
 Raw code and documentation
           ↓
-Chunking and source-location tracking
+Chunking and exact source locations
           ↓
-Tokenization → BM25 index
-          └→ Optional MiniLM embeddings
-                         ↓
-Question → Retrieval → Ranked source locations
-                         ↓
-Read passages → Allocate context → Build Qwen prompt
-                         ↓
-                  Generate answer
-                         ↓
-          Validated JSON with answer and sources
+Identifier tokenization, stopword filtering, and stemming
+          ↓
+BM25 index + optional semantic vectors
+          ↓
+Question → retrieval → ranked source locations
+          ↓
+Read evidence → allocate prompt space → format chat messages
+          ↓
+Qwen generates an answer
+          ↓
+Validated JSON containing the answer and sources
 ```
 
-Main components:
-
-| File | Responsibility |
+| Component | Responsibility |
 | --- | --- |
 | `src/__main__.py` | Fire entry point and controlled command errors |
-| `src/cli.py` | Pipeline orchestration and CLI commands |
-| `src/models.py` | Pydantic input/output models |
-| `src/chunking.py` | Python and documentation chunking |
-| `src/index.py` | Index construction, persistence, retrieval, and query caching |
-| `src/generation.py` | Prompt preparation and local Qwen generation |
+| `src/cli.py` | Pipeline orchestration |
+| `src/models.py` | Pydantic interchange models |
+| `src/chunking.py` | Python and documentation segmentation |
+| `src/index.py` | Index construction, persistence, retrieval, and caching |
+| `src/generation.py` | Prompt preparation and local generation |
 | `src/evaluation.py` | Independent source-based recall calculation |
 | `src/api.py` | Local HTTP interface |
 
-Search files follow `StudentSearchResults`; answer files follow
-`StudentSearchResultsAndAnswer`. These include question IDs, question text,
-retrieved source locations, and, for generation, an answer.
+Search output follows `StudentSearchResults`. Answer output follows
+`StudentSearchResultsAndAnswer`.
 
-The CLI prints human-readable results or summaries in addition to saving JSON.
+Each source records a file path and a half-open character range:
+`text[first_character_index:last_character_index]`.
 
 ## Chunking strategy
 
-Python files are parsed using the built-in AST module. Definition boundaries
-for classes, regular functions, async functions, and decorators provide
-segmentation points, including nested definitions.
+Python uses AST-based boundaries for classes, functions, async functions, and
+decorators, including nested definitions. The code is parsed, not executed.
 
-Markdown documentation uses heading boundaries. `.rst` and `.txt` files are
-also supported. Sections without useful headings remain searchable through
-bounded windows.
+Documentation uses Markdown heading boundaries. Supported extensions are
+`.py`, `.md`, `.rst`, and `.txt`.
 
-Oversized sections are split into overlapping character windows:
+Sections exceeding the configured limit are divided into overlapping windows:
 
 ```text
 overlap = min(200, max_chunk_size // 5)
 ```
 
-The maximum chunk size defaults to 2000 characters and is configurable from
-1 to 2000. Whitespace-only chunks are omitted. Invalid Python syntax falls
-back to character-window segmentation without executing the source.
+The default maximum is 2000 characters. The accepted range is 1–2000.
+Whitespace-only chunks are omitted. Invalid Python falls back to bounded
+character windows.
 
-Each chunk retains:
-
-- Its text.
-- The exact corpus path.
-- Its first character index.
-- Its last character index, excluded from the span.
-
-Smaller chunks improve focus but can lose context. Larger chunks preserve
-context but can mix topics and consume more generation input space.
-Overlap reduces boundary information loss at the cost of duplicated text.
+Small chunks improve focus but can lose surrounding explanation. Large chunks
+preserve context but can mix topics. Overlap reduces boundary information loss
+at the cost of duplicated text.
 
 ## Retrieval method
 
-### Default lexical retrieval: BM25
+### BM25 baseline
 
-The project uses the `bm25s` library with Lucene BM25:
+The default uses the `bm25s` library with Lucene BM25:
 
 ```text
 k1 = 1.5
 b  = 0.75
 ```
 
-BM25 rewards informative matching terms, saturates repeated-term contributions,
-and normalizes for chunk length relative to the corpus average.
+BM25 combines term rarity, saturated term frequency, and document-length
+normalization. Each chunk is treated as a document.
 
-The tokenizer preserves whole identifiers and extracts snake_case/camelCase
-components. It removes English stopwords and selected generic code-query
-terms. Repeated terms are retained.
+Preprocessing:
 
-Each chunk's searchable text includes its file path three times to provide
-module and documentation context.
+1. Preserve complete identifiers.
+2. Extract snake_case and camelCase components.
+3. Remove English stopwords and selected generic terms.
+4. Apply Porter stemming to alphabetic terms.
 
-Retrieval scores chunks, sorts them deterministically, and returns up to `k`
-positive-scoring source locations.
+Identifiers containing underscores or digits are preserved by the stemming
+step. Related word forms can therefore match while complete identifiers
+remain available.
+
+NLTK's PorterStemmer applies spelling rules; it does not require downloading
+a language model or corpus. An in-memory cache avoids repeatedly stemming the
+same terms.
+
+The same tokenizer processes both indexed text and queries. Searchable text
+includes the file path three times to supply contextual terms.
+
+### Index compatibility
+
+The current schema version is 5, reflecting the stemming update.
+
+Index revisions include corpus hashes and indexing settings. A revision change
+prevents query-cache results from an older index from being reused.
+
+After changing tokenization, rebuild the index before searching.
 
 ### Semantic retrieval
 
-The semantic bonus uses:
+The semantic bonus uses the CPU model:
 
 ```text
 sentence-transformers/all-MiniLM-L6-v2
 ```
 
-It generates normalized 384-dimensional embeddings on CPU. The question is
-encoded using the same model. Dot products between normalized vectors produce
-cosine similarity scores.
+It produces normalized 384-dimensional embeddings. Queries use the same model.
+Dot products between normalized vectors provide cosine similarity scores.
 
 ```sh
 uv run python -m src index --semantic=True
+
 uv run python -m src search \
   "reuse previously computed tokens" --mode semantic
 ```
 
-A compatible local Sentence Transformers encoder can be selected:
+A compatible local encoder directory can be selected:
 
 ```sh
 uv run python -m src index \
@@ -407,64 +416,64 @@ uv run python -m src index \
 
 ### Hybrid retrieval
 
-Hybrid mode combines lexical and semantic rankings using reciprocal rank
-fusion, considering up to 100 positive-scoring results from each:
+Hybrid mode combines up to 100 positive-scoring candidates from each ranking
+using reciprocal rank fusion:
 
 ```text
 combined score = sum(1 / (60 + rank))
 ```
 
-Ranks in this expression start at one.
+Ranks start at one in this expression.
 
 ```sh
 uv run python -m src search \
   "reuse previously computed tokens" --mode hybrid
 ```
 
-Hybrid retrieval is not guaranteed to outperform the lexical baseline.
+Hybrid retrieval combines ranking positions rather than incompatible raw
+BM25 and cosine score scales. It is not guaranteed to outperform BM25.
 
 ## Answer generation
 
-Generation uses the retrieved source locations to read evidence from the
-original corpus.
+The default model is Qwen/Qwen3-0.6B, loaded through Transformers and executed
+with PyTorch on CPU.
 
-The implementation:
+Generation:
 
-1. Loads Qwen and its tokenizer when needed.
-2. Reserves output space within the configured context budget.
-3. Tokenizes the evidence and allocates prompt space across passages.
-4. Gives priority to filenames matching question terms, preserving retrieval
-   order for ties and original source citation numbers.
+1. Reads the passages selected by retrieval.
+2. Reserves output tokens within the prompt-and-answer budget.
+3. Gives priority to filenames matching question terms, preserving retrieval
+   order for ties and original citation numbers.
+4. Distributes evidence space across passages.
 5. Applies Qwen's chat template with thinking disabled.
-6. Generates on CPU without random sampling.
+6. Generates without random sampling.
 7. Decodes only the newly generated answer tokens.
 
-The default working context budget is 4096 tokens, including up to 256 output
-tokens. The model's configured context limit is also checked.
-Oversized questions are truncated to their configured allowance.
+The default working budget is 4096 total tokens, reserving up to 256 for the
+answer. The model's configured context limit is checked. Oversized questions
+are truncated to their allotted space.
 
-Instructions request evidence-grounded answers, exact identifiers, citations,
-and abstention when evidence is insufficient. Example values must not be
-treated as documented defaults.
+The prompt requests grounded answers, exact identifiers, citations, and
+abstention when evidence is insufficient. Example values must not be presented
+as defaults unless documented as such.
 
-These instructions do not guarantee factual correctness. Qwen may omit
-prerequisites, fail to cite evidence, or produce incomplete answers. With no
-sources or an empty question, the application returns a fixed abstention
-without running the model.
+These instructions do not guarantee correctness. Qwen can omit prerequisites,
+fail to cite sources, or misinterpret evidence. With an empty question or no
+sources, the application returns a fixed abstention without running the model.
 
 ## Bonus features
 
 ### Incremental indexing
 
-SHA-256 hashes detect file-content changes.
+SHA-256 hashes detect content changes.
 
 - Unchanged compatible chunks are reused.
 - New or edited files are rechunked.
 - Deleted files disappear from the next index.
 - Compatible embeddings for unchanged searchable text are reused.
 
-Global BM25 statistics are rebuilt after changes because term rarity and
-average chunk length depend on the corpus.
+BM25's global statistics are rebuilt when needed because term frequencies
+across documents and average document length depend on the corpus.
 
 ```sh
 uv run python -m src index
@@ -479,20 +488,18 @@ uv run python -m src index --incremental=False
 
 ### Caching
 
-The system persists index artifacts and reuses the complete index when the
-corpus, settings, and required files are unchanged.
+Saved index artifacts are reused when the corpus, configuration, and required
+files are unchanged.
 
-SQLite also stores query results in:
+SQLite query caching stores retrieved source locations under a key containing:
 
 ```text
-data/processed/queries.sqlite3
+index revision + query + k + retrieval mode
 ```
 
-Cache keys include the index revision, query, `k`, and retrieval mode.
-The cache stores retrieved source locations, not generated answers.
+It does not cache generated answers.
 
-Loaded indices and models are reused within their running batch/API objects.
-Downloaded model files can be reused by subsequent processes.
+Loaded index and model objects are also reused within their batch/API process.
 
 ### Local HTTP API
 
@@ -509,114 +516,127 @@ curl -sS http://127.0.0.1:8000/health
 
 curl -sS http://127.0.0.1:8000/search \
   -H 'Content-Type: application/json' \
-  -d '{"query":"dynamic LoRA adapter","k":3,"mode":"lexical"}'
+  -d '{"query":"load a LoRA adapter","k":3,"mode":"lexical"}'
 
 curl -sS http://127.0.0.1:8000/answer \
   -H 'Content-Type: application/json' \
   -d '{"query":"How do I load a LoRA adapter?","k":3}'
 ```
 
-Endpoints:
-
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /health` | Report loaded index readiness |
-| `POST /search` | Retrieve source locations |
-| `POST /answer` | Retrieve sources and generate an answer |
-| `GET /docs` | Automatically generated interactive API documentation |
+| `POST /search` | Retrieve sources |
+| `POST /answer` | Retrieve sources and generate |
+| `GET /docs` | Interactive API documentation |
 
-API requests validate query length and require `0 <= k <= 100`.
-Restart the server after externally rebuilding the index.
+Requests require `0 <= k <= 100` and limit query length.
+Restart the server after rebuilding the index externally.
 
-The API is intended for local use and has no authentication layer.
-Keep it bound to loopback unless access control is added.
+The API is local and unauthenticated. Keep it bound to loopback unless access
+control is added.
 
 ## Performance analysis
 
-The following public-dataset results were measured with 2000-character
-chunks. The supplied moulinette accepted the result files as valid.
+### Current BM25 results after stemming
 
-| Retrieval mode | Docs recall@5: 100 questions | Code recall@5: 99 questions |
+| Dataset | Questions | Recall@1 | Recall@3 | Recall@5 | Recall@10 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Public docs | 100 | 63.0% | 82.0% | 88.0% | 92.0% |
+| Public code | 99 | 52.5% | 76.8% | 80.8% | 90.9% |
+| Private docs, recorded exam | 100 | 60.0% | 78.0% | 80.0% | 83.0% |
+| Private code, recorded exam | 100 | 48.0% | 66.0% | 77.0% | 86.0% |
+
+The supplied retrieval exam on 2026-12-10 reported:
+
+| Check | Reported result | Requirement |
 | --- | ---: | ---: |
-| BM25 | 85.0% | 78.8% |
+| Indexing | 3 seconds | <=300 seconds |
+| Retrieval of 200 questions | 2 seconds | <=90 seconds |
+| Docs recall@5 | 80.0% | >=80% |
+| Code recall@5 | 77.0% | >=50% |
+
+The retrieval exam reported **PASS: 4/4** for that run.
+
+Docs recall was exactly at the threshold. These results do not guarantee the
+same outcome on a different dataset, machine, configuration, or code version.
+The overall project evaluation also includes answer quality, reliability,
+documentation, and student understanding.
+
+### Experiments and trade-offs
+
+Before stemming, public BM25 recall@5 was 85.0% docs and 78.8% code.
+The earlier private exam scored 79.0% docs and 78.0% code, failing the docs
+threshold.
+
+Porter stemming improved public recall@5 to 88.0% docs and 80.8% code.
+The subsequent private retrieval exam passed at 80.0% docs and 77.0% code.
+
+A tested file-diversity reranking rule did not improve private docs recall and
+reduced code recall. It was discarded rather than integrated.
+
+Historical semantic/hybrid measurements, taken before the stemming update:
+
+| Mode | Public docs recall@5 | Public code recall@5 |
+| --- | ---: | ---: |
 | Semantic | 68.0% | 53.5% |
 | Hybrid | 85.0% | 75.8% |
 
-The mandatory targets are docs recall@5 >= 80% and code recall@5 >= 50%.
-The default BM25 workflow meets both targets on these public datasets.
-Private-dataset performance remains unverified.
+Hybrid combines lexical and semantic results, so its historical measurements
+must not be treated as validation of the updated stemming-based hybrid mode.
 
-### Recorded runtime measurements
+Recorded CPU measurements included:
 
-| Operation | Recorded total command time |
-| --- | ---: |
-| Fresh lexical indexing: 1969 files, 28006 chunks | Approximately 12.5 seconds |
-| Semantic retrieval: 100 docs questions | Approximately 20.8 seconds |
-| Semantic retrieval: 99 code questions | Approximately 17.7 seconds |
-| Hybrid retrieval: 100 docs questions | Approximately 21 seconds |
-| Hybrid retrieval: 99 code questions | Approximately 21 seconds |
-| Initial full semantic indexing | Approximately 19 minutes |
-| Reuse of unchanged full semantic index | Approximately 1.85 seconds |
+- Initial full semantic indexing: approximately 19 minutes.
+- Reuse of the unchanged semantic index: approximately 1.85 seconds.
+- Semantic dataset search: approximately 18–21 seconds per public dataset.
+- Hybrid dataset search: approximately 21 seconds per public dataset.
 
-These are recorded runs, not timing guarantees. Hardware, load, cache state,
-downloads, and the current implementation can affect timings.
+School staff clarified that semantic and hybrid bonuses are separate from the
+mandatory lexical baseline. Semantic encoding remains an expensive bonus step.
 
-The official mandatory evaluation checks full lexical indexing against 300
-seconds and retrieval of 200 private questions against 90 seconds. Separate
-public dataset timings do not establish the official throughput result.
+### Other validation
 
-School staff clarified that semantic and hybrid bonuses are assessed
-separately from the mandatory lexical baseline. The slow semantic build is
-documented as a bonus performance limitation.
+Demonstrations included:
 
-### Experiments and observations
+- Incremental edits, updated retrieval, and deleted-file removal.
+- Complete index reuse and persistent query-cache entries.
+- HTTP health, search, answer, and invalid-input responses.
+- Single-answer generation and a three-question answer batch.
+- Output validation and preservation of batch question IDs and sources.
 
-- The earlier TF-IDF implementation obtained 76% docs and 63.6% code recall@5.
-  BM25 improved the measured public results and became the default.
-- An earlier chunk-size comparison measured 83% docs and 75.8% code recall@5
-  with 1000-character chunks, versus 85% and 78.8% with 2000-character chunks.
-- Semantic-only retrieval performed worse than BM25 on both public datasets.
-- Hybrid retrieval matched BM25 at docs recall@5 but scored lower on code.
-- Incremental behavior was demonstrated with temporary-file edits and
-  deletions, followed by checks of the retrieved content.
-- Index reuse and persistent query-cache entries were demonstrated.
-- The HTTP health, search, answer, and invalid-input paths were demonstrated.
-- Generation was manually checked on several examples, including dynamic LoRA
-  loading and OpenAI-compatible server configuration.
+Manual answer checks are not a substitute for the official answer exam, which
+requires at least two satisfactory answers out of three selected questions.
 
-These checks do not replace the official private retrieval run or the
-three-question answer assessment. The answer assessment requires at least two
-satisfactory answers and permits minor incompleteness.
+## Design decisions and challenges
 
-## Design decisions and trade-offs
-
-- **BM25 as the default:** fast and effective for exact identifiers, but less
-  able to match paraphrases with little shared vocabulary.
-- **A dedicated BM25 library:** avoids maintaining a custom scoring formula
-  while retaining control over preprocessing and chunking.
-- **Two chunking strategies:** respect code and documentation structure, with
-  character windows enforcing the source-size limit.
-- **Path weighting:** supplies contextual terms but may also introduce noise.
-- **Exact source locations:** support traceability and evaluator matching;
-  corpus edits require reindexing.
-- **JSON and numerical arrays:** avoid pickle-based index serialization.
-- **Content hashes and revisions:** allow incremental reuse and prevent
-  returning query-cache results for an older index.
-- **CPU models:** work without a GPU but make first-time semantic indexing
-  and answer generation more expensive.
-- **Bounded generation context:** controls memory and runtime but can shorten
-  evidence or very long questions.
-- **Filename-based evidence ordering:** improved a tested server-configuration
-  answer but remains a heuristic rather than a learned reranker.
-- **A shared CLI/API engine:** avoids duplicating retrieval and generation
-  implementations.
+- **BM25 default:** fast and effective for identifiers, but limited when wording
+  differs substantially.
+- **Stemming:** improves matching of word variants, but can merge distinct terms.
+  Complete identifiers with underscores or digits are preserved during stemming.
+- **Structure-aware chunking:** respects code and documentation boundaries while
+  bounded windows enforce the source-size requirement.
+- **Path weighting:** adds module context but can introduce irrelevant matches.
+- **Exact source locations:** support traceability and evaluation matching.
+- **Incremental reuse:** avoids unnecessary chunking and encoding, while global
+  lexical statistics still require refreshing.
+- **Portable persistence:** JSON and numerical arrays avoid pickle-based index
+  serialization.
+- **Small local model:** meets the required default and runs on CPU, but answer
+  quality is constrained.
+- **Bounded context:** limits resource usage but may truncate evidence or long
+  questions.
+- **Evidence ordering:** a small filename heuristic improved a tested
+  server-configuration answer without changing retrieval output.
+- **Shared CLI/API components:** avoid duplicating retrieval and generation.
+- **Third-party corpus discovery:** lint excludes extracted vLLM directories so
+  unrelated corpus modules do not cause project type-checking conflicts.
 
 ## Reliability
 
-The application handles invalid inputs with controlled output or errors rather
-than unhandled Python tracebacks.
+The CLI reports controlled errors instead of unhandled Python tracebacks.
 
-Demonstrated cases include:
+The evaluation sheet's edge cases can be checked with:
 
 ```sh
 uv run python -m src search "" --k 10
@@ -625,26 +645,29 @@ uv run python -m src answer "What is vLLM?" --k 0
 uv run python -m src search_dataset --dataset_path /nonexistent.json
 ```
 
-Empty results and nonzero exit codes for invalid files are expected.
-Graceful failure does not mean incorrectly reporting an operation as successful.
+Empty results, abstention, and a nonzero exit status for an invalid file are
+acceptable. They must not be confused with successful processing of valid input.
 
-## Model downloads and cache configuration
+## Model downloads
 
-The public Qwen and MiniLM models do not require a personal API key.
-Their first use requires network access to Hugging Face and its storage
-destinations. Once all required files are cached, they can be loaded offline.
+Public Qwen and MiniLM downloads do not require a personal API key.
+Initial downloads require Internet access. Once all required files are cached,
+models can be loaded offline.
 
-Cache locations follow the environment configuration. On 42 machines, source
-`.goinfre.env` to direct downloads to goinfre. Without an override, Hugging Face
-normally uses its standard user cache.
+Cache locations follow the environment configuration:
 
-`HF_HOME` selects Hugging Face's storage root; `HF_HUB_CACHE` can select the
-model-repository cache directly.
+- `HF_HOME`: Hugging Face storage root.
+- `HF_HUB_CACHE`: model-repository cache location.
+
+The manual goinfre configuration above keeps these downloads outside home
+storage.
 
 ## Resources
 
+- The supplied project subject and evaluation sheet.
 - [bm25s](https://github.com/xhluca/bm25s)
 - [BM25 overview](https://en.wikipedia.org/wiki/Okapi_BM25)
+- [NLTK PorterStemmer](https://www.nltk.org/api/nltk.stem.porter.html)
 - [Scikit-learn text feature extraction](https://scikit-learn.org/stable/modules/feature_extraction.html#text-feature-extraction)
 - [Sentence Transformers](https://www.sbert.net/)
 - [MiniLM model card](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
